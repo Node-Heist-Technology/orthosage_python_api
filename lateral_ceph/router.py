@@ -83,7 +83,7 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
     import torch
 
     from .landmarks import (COLORS, LANDMARK_LABELS, LANDMARK_SYMBOLS,
-                            decode_heatmaps, heatmap_to_image_coords,
+                            decode_heatmaps_subpixel, heatmap_to_image_coords,
                             hex_to_rgb, image_to_original_coords)
 
     model = STATE["model"]
@@ -107,7 +107,9 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
     with STATE["lock"], torch.no_grad():
         hm_pred = model(tensor)
 
-    hm_coords = decode_heatmaps(hm_pred.float().cpu())
+    # Sub-pixel peak + per-landmark confidence (see decode_heatmaps_subpixel).
+    hm_coords, confidence = decode_heatmaps_subpixel(hm_pred.float().cpu())
+    confidence = confidence[0].numpy()
     img_coords = heatmap_to_image_coords(hm_coords, imgsz)
     orig_size = torch.tensor([[orig_h, orig_w]], dtype=torch.float32)
     orig_coords = image_to_original_coords(img_coords, orig_size, imgsz)[0].numpy()
@@ -130,6 +132,8 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
             "x": float(orig_coords[i, 0]),
             "y": float(orig_coords[i, 1]),
             "label": LANDMARK_LABELS[sym],
+            # 0-1, how sure the model is (heatmap peak); low = check this point.
+            "confidence": round(float(confidence[i]), 3),
         }
         for i, sym in enumerate(LANDMARK_SYMBOLS)
     }

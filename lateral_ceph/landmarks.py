@@ -64,6 +64,52 @@ def decode_heatmaps(heatmaps: torch.Tensor) -> torch.Tensor:
     return torch.stack([x, y], dim=-1)    # (B, N, 2)
 
 
+def decode_heatmaps_subpixel(heatmaps: torch.Tensor):
+    """
+    Decode heatmaps to sub-pixel landmark coordinates plus a confidence.
+
+    Plain argmax snaps every point to the heatmap grid (stride 4, so steps of
+    4 input pixels -- about 1.5 mm on a typical ceph). Here the peak is refined
+    by fitting a parabola through it and its two neighbours on each axis, which
+    recovers the centre of the predicted Gaussian to a fraction of a cell.
+
+    Args:
+        heatmaps: (B, N, H, W)
+
+    Returns:
+        coords: (B, N, 2) in heatmap (x, y) space, same convention as
+                decode_heatmaps() (cell index, refined by up to +/- 0.5)
+        confidence: (B, N) peak value clamped to [0, 1] (the training target
+                is a Gaussian with peak 1, so ~1 means a sharp, sure peak)
+    """
+    B, N, H, W = heatmaps.shape
+    flat = heatmaps.reshape(B, N, -1)
+    peak, idx = flat.max(dim=-1)                       # (B, N)
+    x = (idx % W).long()
+    y = (idx // W).long()
+
+    def offset(minus, centre, plus):
+        # Vertex of the parabola through (-1, minus), (0, centre), (1, plus).
+        denom = minus - 2 * centre + plus
+        off = torch.where(denom < -1e-6, 0.5 * (minus - plus) / denom, torch.zeros_like(denom))
+        return off.clamp(-0.5, 0.5)
+
+    hm = heatmaps
+    b = torch.arange(B).view(B, 1).expand(B, N)
+    n = torch.arange(N).view(1, N).expand(B, N)
+    xm, xp = (x - 1).clamp(0, W - 1), (x + 1).clamp(0, W - 1)
+    ym, yp = (y - 1).clamp(0, H - 1), (y + 1).clamp(0, H - 1)
+    c = hm[b, n, y, x]
+    dx = offset(hm[b, n, y, xm], c, hm[b, n, y, xp])
+    dy = offset(hm[b, n, ym, x], c, hm[b, n, yp, x])
+    # No neighbour on the edge: keep the integer position.
+    dx = torch.where((x == 0) | (x == W - 1), torch.zeros_like(dx), dx)
+    dy = torch.where((y == 0) | (y == H - 1), torch.zeros_like(dy), dy)
+
+    coords = torch.stack([x.float() + dx, y.float() + dy], dim=-1)
+    return coords, peak.clamp(0, 1)
+
+
 def heatmap_to_image_coords(heatmap_coords: torch.Tensor, imgsz: int) -> torch.Tensor:
     """
     Scale heatmap coordinates (at stride 4) to image-space coordinates.
