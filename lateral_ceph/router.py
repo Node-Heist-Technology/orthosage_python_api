@@ -13,11 +13,16 @@ Environment:
     LATERAL_CEPH_WEIGHTS  checkpoint path (default: lateral_ceph/weights/best.pt,
                           i.e. py1's runs/train/full_run/best.pt)
     LATERAL_CEPH_DEVICE   cpu | cuda (default: cuda if available, else cpu)
+    LATERAL_CEPH_MIN_CONFIDENCE  median landmark confidence below which the
+                          image is rejected as not a lateral ceph (default 0.7)
 
 Endpoint:
     POST /analyze/lateral-ceph   multipart "file"
         ?format=json   (default) {"landmarks": {sym: {x, y, label}}, "width", "height"}
         ?format=image  PNG with the landmarks drawn on it
+        ?force=true    skip the "is this a lateral ceph" check
+    422 {"detail": {"code": "not_lateral_ceph", ...}} when the image does not
+    look like a lateral cephalogram (see NOT_CEPH_* below).
 """
 
 import io
@@ -34,6 +39,12 @@ HERE = Path(__file__).resolve().parent
 WEIGHTS = Path(os.environ.get("LATERAL_CEPH_WEIGHTS", HERE / "weights" / "best.pt"))
 
 router = APIRouter(tags=["lateral-ceph"])
+
+# "Is this a lateral ceph?" check, from the model's own heatmap peaks. On real
+# cephs (25 Aariz test images + 3 clinic uploads, incl. a 9-year-old on a
+# 947 px image) the median landmark confidence was 0.974-0.995; on photos,
+# intraoral images, a frontal X-ray, logos and masks it was 0.02-0.41.
+NOT_CEPH_MIN_MEDIAN = float(os.environ.get("LATERAL_CEPH_MIN_CONFIDENCE", 0.7))
 
 STATE: dict = {"model": None, "device": None, "imgsz": 512, "error": None,
                "lock": threading.Lock()}
@@ -79,7 +90,8 @@ def status() -> dict:
 
 @router.post("/analyze/lateral-ceph")
 def analyze_lateral_ceph(file: UploadFile = File(...),
-                         format: str = Query("json", pattern="^(json|image)$")):
+                         format: str = Query("json", pattern="^(json|image)$"),
+                         force: bool = Query(False)):
     import torch
 
     from .landmarks import (COLORS, CONSTRUCTED_LABELS, LANDMARK_LABELS,
@@ -110,6 +122,14 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
     # Sub-pixel peak + per-landmark confidence (see decode_heatmaps_subpixel).
     hm_coords, confidence = decode_heatmaps_subpixel(hm_pred.float().cpu())
     confidence = confidence[0].numpy()
+    median_conf = float(np.median(confidence))
+    if not force and median_conf < NOT_CEPH_MIN_MEDIAN:
+        raise HTTPException(422, {
+            "code": "not_lateral_ceph",
+            "message": "This image does not look like a lateral cephalogram.",
+            "median_confidence": round(median_conf, 3),
+            "threshold": NOT_CEPH_MIN_MEDIAN,
+        })
     img_coords = heatmap_to_image_coords(hm_coords, imgsz)
     orig_size = torch.tensor([[orig_h, orig_w]], dtype=torch.float32)
     orig_coords = image_to_original_coords(img_coords, orig_size, imgsz)[0].numpy()

@@ -153,6 +153,13 @@ posterior ramus border on the X-ray and builds WebCeph-style tangent lines:
 
 `MPt` and `Goc` are omitted when the construction fails.
 
+Images that do not look like a lateral cephalogram (photos, intraoral images,
+frontal X-rays...) are rejected with **422**
+`{"detail": {"code": "not_lateral_ceph", "message", "median_confidence", "threshold"}}`.
+The check uses the median heatmap-peak confidence of the 29 landmarks
+(cephs ~0.97+, other images <0.45; threshold `LATERAL_CEPH_MIN_CONFIDENCE`,
+default 0.7). Add `?force=true` to skip it.
+
 Weights are **not in git**: copy py1's `runs/train/full_run/best.pt` to
 `lateral_ceph/weights/best.pt` (or set `LATERAL_CEPH_WEIGHTS`).
 
