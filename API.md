@@ -141,6 +141,25 @@ response are unchanged from py1; only the URL is new.
 | POST | `/analyze/lateral-ceph` | JSON | `{"landmarks": {"S": {"x", "y", "label"}, ...}, "width", "height"}` in original pixels |
 | POST | `/analyze/lateral-ceph?format=image` | `image/png` | landmarks drawn on the input |
 
+After the model, `lateral_ceph/mandible.py` traces the lower border and the
+posterior ramus border on the X-ray and builds WebCeph-style tangent lines:
+
+- `R` (Ramus Down) is moved to where the line from Ar touches the posterior
+  ramus border, just above the jaw angle (the model's own R is kept if the
+  border cannot be traced).
+- `MPt` "Mandibular Plane Tangent (MPt)": where the line from Me touches the
+  lower border. The mandibular plane is Me -> MPt.
+- `Goc` "Constructed Gonion (Goc)": where the two tangents cross.
+
+`MPt` and `Goc` are omitted when the construction fails.
+
+Images that do not look like a lateral cephalogram (photos, intraoral images,
+frontal X-rays...) are rejected with **422**
+`{"detail": {"code": "not_lateral_ceph", "message", "median_confidence", "threshold"}}`.
+The check uses the median heatmap-peak confidence of the 29 landmarks
+(cephs ~0.97+, other images <0.45; threshold `LATERAL_CEPH_MIN_CONFIDENCE`,
+default 0.7). Add `?force=true` to skip it.
+
 Weights are **not in git**: copy py1's `runs/train/full_run/best.pt` to
 `lateral_ceph/weights/best.pt` (or set `LATERAL_CEPH_WEIGHTS`).
 

@@ -13,11 +13,16 @@ Environment:
     LATERAL_CEPH_WEIGHTS  checkpoint path (default: lateral_ceph/weights/best.pt,
                           i.e. py1's runs/train/full_run/best.pt)
     LATERAL_CEPH_DEVICE   cpu | cuda (default: cuda if available, else cpu)
+    LATERAL_CEPH_MIN_CONFIDENCE  median landmark confidence below which the
+                          image is rejected as not a lateral ceph (default 0.7)
 
 Endpoint:
     POST /analyze/lateral-ceph   multipart "file"
         ?format=json   (default) {"landmarks": {sym: {x, y, label}}, "width", "height"}
         ?format=image  PNG with the landmarks drawn on it
+        ?force=true    skip the "is this a lateral ceph" check
+    422 {"detail": {"code": "not_lateral_ceph", ...}} when the image does not
+    look like a lateral cephalogram (see NOT_CEPH_* below).
 """
 
 import io
@@ -34,6 +39,12 @@ HERE = Path(__file__).resolve().parent
 WEIGHTS = Path(os.environ.get("LATERAL_CEPH_WEIGHTS", HERE / "weights" / "best.pt"))
 
 router = APIRouter(tags=["lateral-ceph"])
+
+# "Is this a lateral ceph?" check, from the model's own heatmap peaks. On real
+# cephs (25 Aariz test images + 3 clinic uploads, incl. a 9-year-old on a
+# 947 px image) the median landmark confidence was 0.974-0.995; on photos,
+# intraoral images, a frontal X-ray, logos and masks it was 0.02-0.41.
+NOT_CEPH_MIN_MEDIAN = float(os.environ.get("LATERAL_CEPH_MIN_CONFIDENCE", 0.7))
 
 STATE: dict = {"model": None, "device": None, "imgsz": 512, "error": None,
                "lock": threading.Lock()}
@@ -79,11 +90,12 @@ def status() -> dict:
 
 @router.post("/analyze/lateral-ceph")
 def analyze_lateral_ceph(file: UploadFile = File(...),
-                         format: str = Query("json", pattern="^(json|image)$")):
+                         format: str = Query("json", pattern="^(json|image)$"),
+                         force: bool = Query(False)):
     import torch
 
-    from .landmarks import (COLORS, LANDMARK_LABELS, LANDMARK_SYMBOLS,
-                            decode_heatmaps_subpixel, heatmap_to_image_coords,
+    from .landmarks import (COLORS, CONSTRUCTED_LABELS, LANDMARK_LABELS,
+                            LANDMARK_SYMBOLS, decode_heatmaps_subpixel, heatmap_to_image_coords,
                             hex_to_rgb, image_to_original_coords)
 
     model = STATE["model"]
@@ -110,9 +122,39 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
     # Sub-pixel peak + per-landmark confidence (see decode_heatmaps_subpixel).
     hm_coords, confidence = decode_heatmaps_subpixel(hm_pred.float().cpu())
     confidence = confidence[0].numpy()
+    median_conf = float(np.median(confidence))
+    if not force and median_conf < NOT_CEPH_MIN_MEDIAN:
+        raise HTTPException(422, {
+            "code": "not_lateral_ceph",
+            "message": "This image does not look like a lateral cephalogram.",
+            "median_confidence": round(median_conf, 3),
+            "threshold": NOT_CEPH_MIN_MEDIAN,
+        })
     img_coords = heatmap_to_image_coords(hm_coords, imgsz)
     orig_size = torch.tensor([[orig_h, orig_w]], dtype=torch.float32)
     orig_coords = image_to_original_coords(img_coords, orig_size, imgsz)[0].numpy()
+
+    # WebCeph-style mandibular plane / ramus plane (see mandible.py): move RD
+    # to the posterior-ramus tangent point and add the lower-border tangent
+    # point and the constructed gonion. On failure the model's R is kept and
+    # the two extra points are omitted.
+    from .mandible import mandibular_tangents
+    idx = {s: i for i, s in enumerate(LANDMARK_SYMBOLS)}
+    extra = {}
+    try:
+        tan = mandibular_tangents(np.asarray(img.convert("L"), np.float32),
+                                  orig_coords[idx["Ar"]], orig_coords[idx["Go"]],
+                                  orig_coords[idx["Me"]])
+    except Exception as e:  # noqa: BLE001
+        print(f"[lateral-ceph] tangent construction failed: {e}")
+        tan = None
+    if tan is not None:
+        conf_mand = float(min(confidence[idx["Ar"]], confidence[idx["Go"]], confidence[idx["Me"]]))
+        orig_coords[idx["R"]] = tan["ramus_point"]
+        confidence[idx["R"]] = conf_mand
+        extra["MPt"] = (tan["mp_point"], conf_mand)
+        if tan["gonion_c"] is not None:
+            extra["Goc"] = (tan["gonion_c"], conf_mand)
 
     if format == "image":
         draw = ImageDraw.Draw(img)
@@ -123,6 +165,10 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
             draw.ellipse([(px - r, py - r), (px + r, py + r)], fill=color,
                          outline="white", width=1)
             draw.text((px + r + 2, py - 6), LANDMARK_SYMBOLS[i], fill=color)
+        for sym, (pt, _) in extra.items():
+            px, py = float(pt[0]), float(pt[1])
+            draw.ellipse([(px - 5, py - 5), (px + 5, py + 5)], outline="yellow", width=2)
+            draw.text((px + 8, py - 6), sym, fill="yellow")
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return Response(buf.getvalue(), media_type="image/png")
@@ -137,4 +183,7 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
         }
         for i, sym in enumerate(LANDMARK_SYMBOLS)
     }
+    for sym, (pt, conf) in extra.items():
+        landmarks[sym] = {"x": float(pt[0]), "y": float(pt[1]),
+                          "label": CONSTRUCTED_LABELS[sym], "confidence": round(conf, 3)}
     return JSONResponse({"landmarks": landmarks, "width": orig_w, "height": orig_h})
