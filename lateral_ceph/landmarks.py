@@ -30,6 +30,15 @@ LANDMARK_LABELS = {
     'UMT': 'Upper Molar Cusp Tip', 'UPM': 'Upper 2nd PM Cusp Tip',
 }
 
+# Points constructed after the model (lateral_ceph/mandible.py), appended to
+# the response after the 29 model landmarks. 'R' keeps its symbol but is moved
+# to the posterior-ramus tangent point when the construction succeeds.
+CONSTRUCTED_SYMBOLS = ['MPt', 'Goc']
+CONSTRUCTED_LABELS = {
+    'MPt': 'Mandibular Plane Tangent (MPt)',
+    'Goc': 'Constructed Gonion (Goc)',
+}
+
 # Distinct colors per landmark (hex)
 COLORS = [
     '#FF5722', '#2196F3', '#4CAF50', '#FF9800', '#9C27B0',

@@ -82,8 +82,8 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
                          format: str = Query("json", pattern="^(json|image)$")):
     import torch
 
-    from .landmarks import (COLORS, LANDMARK_LABELS, LANDMARK_SYMBOLS,
-                            decode_heatmaps_subpixel, heatmap_to_image_coords,
+    from .landmarks import (COLORS, CONSTRUCTED_LABELS, LANDMARK_LABELS,
+                            LANDMARK_SYMBOLS, decode_heatmaps_subpixel, heatmap_to_image_coords,
                             hex_to_rgb, image_to_original_coords)
 
     model = STATE["model"]
@@ -114,6 +114,28 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
     orig_size = torch.tensor([[orig_h, orig_w]], dtype=torch.float32)
     orig_coords = image_to_original_coords(img_coords, orig_size, imgsz)[0].numpy()
 
+    # WebCeph-style mandibular plane / ramus plane (see mandible.py): move RD
+    # to the posterior-ramus tangent point and add the lower-border tangent
+    # point and the constructed gonion. On failure the model's R is kept and
+    # the two extra points are omitted.
+    from .mandible import mandibular_tangents
+    idx = {s: i for i, s in enumerate(LANDMARK_SYMBOLS)}
+    extra = {}
+    try:
+        tan = mandibular_tangents(np.asarray(img.convert("L"), np.float32),
+                                  orig_coords[idx["Ar"]], orig_coords[idx["Go"]],
+                                  orig_coords[idx["Me"]])
+    except Exception as e:  # noqa: BLE001
+        print(f"[lateral-ceph] tangent construction failed: {e}")
+        tan = None
+    if tan is not None:
+        conf_mand = float(min(confidence[idx["Ar"]], confidence[idx["Go"]], confidence[idx["Me"]]))
+        orig_coords[idx["R"]] = tan["ramus_point"]
+        confidence[idx["R"]] = conf_mand
+        extra["MPt"] = (tan["mp_point"], conf_mand)
+        if tan["gonion_c"] is not None:
+            extra["Goc"] = (tan["gonion_c"], conf_mand)
+
     if format == "image":
         draw = ImageDraw.Draw(img)
         for i in range(len(orig_coords)):
@@ -123,6 +145,10 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
             draw.ellipse([(px - r, py - r), (px + r, py + r)], fill=color,
                          outline="white", width=1)
             draw.text((px + r + 2, py - 6), LANDMARK_SYMBOLS[i], fill=color)
+        for sym, (pt, _) in extra.items():
+            px, py = float(pt[0]), float(pt[1])
+            draw.ellipse([(px - 5, py - 5), (px + 5, py + 5)], outline="yellow", width=2)
+            draw.text((px + 8, py - 6), sym, fill="yellow")
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return Response(buf.getvalue(), media_type="image/png")
@@ -137,4 +163,7 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
         }
         for i, sym in enumerate(LANDMARK_SYMBOLS)
     }
+    for sym, (pt, conf) in extra.items():
+        landmarks[sym] = {"x": float(pt[0]), "y": float(pt[1]),
+                          "label": CONSTRUCTED_LABELS[sym], "confidence": round(conf, 3)}
     return JSONResponse({"landmarks": landmarks, "width": orig_w, "height": orig_h})
