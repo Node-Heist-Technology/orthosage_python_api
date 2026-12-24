@@ -11,7 +11,9 @@ endpoint returns 503.
 
 Environment:
     LATERAL_CEPH_WEIGHTS  checkpoint path (default: lateral_ceph/weights/best.pt,
-                          i.e. py1's runs/train/full_run/best.pt)
+                          i.e. v1, py1's runs/train/full_run/best.pt at 256 px;
+                          v2 is weights/ceph_hrnet512_v2.pt at 512 px). The
+                          input size comes from the checkpoint's args.
     LATERAL_CEPH_DEVICE   cpu | cuda (default: cuda if available, else cpu)
     LATERAL_CEPH_MIN_CONFIDENCE  median landmark confidence below which the
                           image is rejected as not a lateral ceph (default 0.7)
@@ -26,6 +28,7 @@ Endpoint:
 """
 
 import io
+import json
 import os
 import threading
 from pathlib import Path
@@ -45,6 +48,25 @@ router = APIRouter(tags=["lateral-ceph"])
 # 947 px image) the median landmark confidence was 0.974-0.995; on photos,
 # intraoral images, a frontal X-ray, logos and masks it was 0.02-0.41.
 NOT_CEPH_MIN_MEDIAN = float(os.environ.get("LATERAL_CEPH_MIN_CONFIDENCE", 0.7))
+
+# Per-landmark review status. The heatmap confidence alone is a poor error
+# signal on real cephs (almost always >0.95, even on points 4 mm off), so a
+# point is also flagged when it is one the model is known to get wrong more
+# often. Thresholds and the evidence behind them: review_thresholds.json.
+_REVIEW = json.loads((Path(__file__).parent / "review_thresholds.json").read_text())
+REVIEW_MIN_CONF = float(os.environ.get("LATERAL_CEPH_REVIEW_CONFIDENCE", _REVIEW["min_confidence"]))
+REVIEW_DIFFICULT = set(_REVIEW["difficult"])
+
+
+def review_status(sym: str, conf: float, constructed: bool = False) -> dict:
+    """{"status": "ok" | "review" | "constructed", "reason": str | None}."""
+    if constructed:
+        return {"status": "constructed", "reason": "geometric construction from the bone outline"}
+    if conf < REVIEW_MIN_CONF:
+        return {"status": "review", "reason": "low_confidence"}
+    if sym in REVIEW_DIFFICULT:
+        return {"status": "review", "reason": "difficult_landmark"}
+    return {"status": "ok", "reason": None}
 
 STATE: dict = {"model": None, "device": None, "imgsz": 512, "error": None,
                "lock": threading.Lock()}
@@ -180,10 +202,14 @@ def analyze_lateral_ceph(file: UploadFile = File(...),
             "label": LANDMARK_LABELS[sym],
             # 0-1, how sure the model is (heatmap peak); low = check this point.
             "confidence": round(float(confidence[i]), 3),
+            # "ok" / "review" / "constructed" -- see review_status().
+            "review": review_status(sym, float(confidence[i]),
+                                    constructed=(sym == "R" and tan is not None)),
         }
         for i, sym in enumerate(LANDMARK_SYMBOLS)
     }
     for sym, (pt, conf) in extra.items():
         landmarks[sym] = {"x": float(pt[0]), "y": float(pt[1]),
-                          "label": CONSTRUCTED_LABELS[sym], "confidence": round(conf, 3)}
+                          "label": CONSTRUCTED_LABELS[sym], "confidence": round(conf, 3),
+                          "review": review_status(sym, conf, constructed=True)}
     return JSONResponse({"landmarks": landmarks, "width": orig_w, "height": orig_h})

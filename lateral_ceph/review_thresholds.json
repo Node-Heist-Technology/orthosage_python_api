@@ -1,0 +1,5 @@
+{
+ "source": "Aariz valid split (150 images, senior annotations); checked on the test split. Difficult = more than 8% of the model's points off by >4 mm on valid. Test split: difficult points 12% off by >4 mm vs 2.6% for the rest; confidence <0.95 points average >=2.6 mm error vs 1.48 mm.",
+ "min_confidence": 0.95,
+ "difficult": ["Co", "Go", "Or", "Po", "R", "UMT"]
+}

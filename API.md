@@ -153,6 +153,14 @@ posterior ramus border on the X-ray and builds WebCeph-style tangent lines:
 
 `MPt` and `Goc` are omitted when the construction fails.
 
+Each landmark also carries `review`: `{"status": "ok" | "review" | "constructed", "reason": ...}`.
+`review` means the clinician should check the point: either its confidence is below 0.95
+(`low_confidence`), or it is one the model misplaces more often (`difficult_landmark`: Co, Go,
+Or, Po, R, UMT; on the Aariz test split these were >4 mm off 12% of the time vs 2.6% for the
+rest). `constructed` marks RD (when moved to the ramus tangent), `MPt` and `Goc`. Thresholds
+and evidence: `lateral_ceph/review_thresholds.json`; confidence cut-off overridable with
+`LATERAL_CEPH_REVIEW_CONFIDENCE`.
+
 Images that do not look like a lateral cephalogram (photos, intraoral images,
 frontal X-rays...) are rejected with **422**
 `{"detail": {"code": "not_lateral_ceph", "message", "median_confidence", "threshold"}}`.
@@ -160,8 +168,18 @@ The check uses the median heatmap-peak confidence of the 29 landmarks
 (cephs ~0.97+, other images <0.45; threshold `LATERAL_CEPH_MIN_CONFIDENCE`,
 default 0.7). Add `?force=true` to skip it.
 
-Weights are **not in git**: copy py1's `runs/train/full_run/best.pt` to
-`lateral_ceph/weights/best.pt` (or set `LATERAL_CEPH_WEIGHTS`).
+Weights are **not in git**. The active file is chosen with
+`LATERAL_CEPH_WEIGHTS` (default `lateral_ceph/weights/best.pt`); the input
+size is read from the checkpoint, and `/health` reports the file in use.
+
+| File | Input | Test MRE (Aariz, 150 images) | Within 2 mm | CPU time / X-ray |
+|---|---|---|---|---|
+| `best.pt` (v1, py1's `runs/train/full_run/best.pt`) | 256 px | 1.49 mm | 77.6% | ~0.5 s |
+| `ceph_hrnet512_v2.pt` (v2, `lateral_ceph/train.py`, run `r512_unc` epoch 102) | 512 px | 1.18 mm | 84.8% | ~0.9 s |
+
+v2 is no worse than v1 on any landmark (paired bootstrap, 95% CI) and
+better on 27 of 29. To roll back, point `LATERAL_CEPH_WEIGHTS` at `best.pt`
+and restart.
 
 ```bash
 # was: curl -X POST "https://py1.ekict.com/predict" -F "file=@ceph.png"

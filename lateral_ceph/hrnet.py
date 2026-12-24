@@ -4,6 +4,7 @@ Supports HRNet-W32 and HRNet-W48 variants.
 Reference: Deep High-Resolution Representation Learning for Visual Recognition (Sun et al., 2019)
 """
 
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -161,7 +162,7 @@ class HRNet(nn.Module):
         4: {'num_modules': 3, 'num_blocks': [4, 4, 4, 4]},
     }
 
-    def __init__(self, num_landmarks=29, width=32):
+    def __init__(self, num_landmarks=29, width=32, uncertainty=False):
         super().__init__()
         self.width = width
         C = width
@@ -230,6 +231,14 @@ class HRNet(nn.Module):
         # Detection head: 1x1 conv on highest-resolution branch
         self.head = nn.Conv2d(self.channels[0], num_landmarks, 1)
 
+        # Optional uncertainty head: per landmark, the high-res features are
+        # pooled under that landmark's own (softmaxed) heatmap and mapped to
+        # log b, the scale of the expected localisation error (heatmap px).
+        # Trained on detached inputs, so it never changes the landmarks.
+        self.uncertainty = None
+        if uncertainty:
+            self.uncertainty = UncertaintyHead(self.channels[0], num_landmarks)
+
         self._init_weights()
 
     def _make_stage(self, stage_id, num_channels, multi_scale_output):
@@ -275,7 +284,7 @@ class HRNet(nn.Module):
                 out.append(layer(x_list[-1]))
         return out
 
-    def forward(self, x):
+    def forward(self, x, return_uncertainty=False):
         x = self.stem(x)            # (B, 64, H/4, W/4)
         x = self.stage1(x)          # (B, 256, H/4, W/4)
 
@@ -303,14 +312,47 @@ class HRNet(nn.Module):
         # x is now a list with 1 element (multi_scale_output=False)
         feat = x[0]                 # (B, C, H/4, W/4)
         heatmaps = self.head(feat)  # (B, num_landmarks, H/4, W/4)
+        if return_uncertainty:
+            if self.uncertainty is None:
+                return heatmaps, None
+            return heatmaps, self.uncertainty(feat.detach(), heatmaps.detach())
         return heatmaps
 
 
-def build_hrnet(model_name='hrnet_w32', num_landmarks=29, pretrained=False):
+class UncertaintyHead(nn.Module):
+    """Predicts log b per landmark (Laplace scale of the localisation error,
+    in heatmap pixels) from features pooled under that landmark's heatmap."""
+
+    def __init__(self, channels, num_landmarks, hidden=64):
+        super().__init__()
+        self.proj = nn.Sequential(nn.Conv2d(channels, hidden, 1), nn.ReLU(inplace=True))
+        self.embed = nn.Embedding(num_landmarks, hidden)
+        self.mlp = nn.Sequential(nn.Linear(hidden * 2 + 3, hidden), nn.ReLU(inplace=True),
+                                 nn.Linear(hidden, 1))
+
+    def forward(self, feat, heatmaps):
+        B, N, H, W = heatmaps.shape
+        f = self.proj(feat).flatten(2)                            # (B, h, HW)
+        logits = heatmaps.flatten(2) * 10.0
+        attn = logits.softmax(-1)                                 # (B, N, HW)
+        pooled = torch.einsum('bnk,bhk->bnh', attn, f)           # (B, N, h)
+        flat = heatmaps.flatten(2)
+        peak = flat.max(-1).values
+        ent = -(attn * (attn + 1e-9).log()).sum(-1) / math.log(H * W)
+        ys = torch.arange(H, device=heatmaps.device).repeat_interleave(W).float()
+        xs = torch.arange(W, device=heatmaps.device).repeat(H).float()
+        mx, my = (attn * xs).sum(-1), (attn * ys).sum(-1)
+        spread = ((attn * ((xs - mx[..., None]) ** 2 + (ys - my[..., None]) ** 2)).sum(-1) + 1e-6).sqrt() / H
+        stats = torch.stack([peak, ent, spread], -1)
+        emb = self.embed.weight[None].expand(B, -1, -1)
+        return self.mlp(torch.cat([pooled, emb, stats], -1)).squeeze(-1)  # (B, N) log b
+
+
+def build_hrnet(model_name='hrnet_w32', num_landmarks=29, pretrained=False, uncertainty=False):
     width_map = {'hrnet_w32': 32, 'hrnet_w48': 48}
     if model_name not in width_map:
         raise ValueError(f"Unknown model: {model_name}. Choose from {list(width_map)}")
-    model = HRNet(num_landmarks=num_landmarks, width=width_map[model_name])
+    model = HRNet(num_landmarks=num_landmarks, width=width_map[model_name], uncertainty=uncertainty)
 
     if pretrained:
         _load_pretrained(model, model_name)
